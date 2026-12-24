@@ -1,5 +1,6 @@
 """Downloading and installing new versions of the app."""
 import io
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -17,6 +18,18 @@ FILES = {
 }
 
 
+def make_key(folder, name):
+    path = Path(folder, name)
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", path],
+                   check=True)
+    return path
+
+
+def sign(files, key, namespace="upkeep"):
+    return subprocess.run(["ssh-keygen", "-Y", "sign", "-f", key, "-n", namespace],
+                          input=upkeep.signed_text(files), capture_output=True, check=True).stdout
+
+
 def archive(files):
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w:gz") as tar:
@@ -28,8 +41,47 @@ def archive(files):
 
 
 class Reading(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.key, cls.other_key = make_key(folder.name, "key"), make_key(folder.name, "other")
+        public = cls.key.with_suffix(".pub").read_text().strip()
+        patch = mock.patch.object(upkeep, "RELEASE_KEYS", (public,))
+        patch.start()
+        cls.addClassCleanup(patch.stop)
+
+    def signed(self, files):
+        return files | {"release.sig": sign(files, self.key)}
+
+    def refused(self, files):
+        with self.assertRaisesRegex(ValueError, "isn't signed"):
+            upkeep.read_release(archive(files))
+
+    def test_refuses_anything_but_the_signed_files(self):
+        good = self.signed(FILES)
+        upkeep.read_release(archive(good))
+        self.refused(FILES)
+        self.refused(good | {"release.sig": b""})
+        self.refused(good | {"upkeep_app/main.py": b"evil"})
+        self.refused(good | {"upkeep_app/extra.py": b""})
+        self.refused({k: v for k, v in good.items() if k != "upkeep_app/shell/new.sh"})
+
+    def test_refuses_other_keys_and_other_uses_of_the_key(self):
+        self.refused(FILES | {"release.sig": sign(FILES, self.other_key)})
+        self.refused(FILES | {"release.sig": sign(FILES, self.key, namespace="file")})
+        with mock.patch.object(upkeep, "RELEASE_KEYS", ()):
+            self.refused(self.signed(FILES))
+
+    def test_two_keys_can_be_trusted_while_changing_them(self):
+        both = tuple(key.with_suffix(".pub").read_text().strip()
+                     for key in (self.key, self.other_key))
+        with mock.patch.object(upkeep, "RELEASE_KEYS", both):
+            for key in (self.key, self.other_key):
+                upkeep.read_release(archive(FILES | {"release.sig": sign(FILES, key)}))
+
     def test_reads_version_and_app_files_only(self):
-        release = upkeep.read_release(archive(FILES | {
+        release = upkeep.read_release(archive(self.signed(FILES) | {
             "README.md": b"", "upkeep_app/../../evil.py": b"", "upkeep_app/.hidden": b"",
             "/etc/evil": b""}))
         self.assertEqual((release.version, release.changes), ("9.0.0", "New things"))
@@ -40,7 +92,7 @@ class Reading(unittest.TestCase):
         for bad in (without_main, FILES | {"upkeep_app/main.py": b"def"},
                     FILES | {"upkeep.py": b"x = 1"}):
             with self.assertRaises((ValueError, SyntaxError)):
-                upkeep.read_release(archive(bad))
+                upkeep.read_release(archive(self.signed(bad)))
 
 
 class Installing(unittest.TestCase):
@@ -86,6 +138,14 @@ class Installing(unittest.TestCase):
         with self.assertRaises(OSError):
             upkeep.install_release(FILES, self.folder)
         self.assertEqual(self.read("upkeep.py"), b"old")
+
+    def test_first_download_is_never_older(self):
+        (self.folder / "upkeep.py.bak").write_text("previous")
+        old = upkeep.Release("1.0.0", "", FILES)
+        with mock.patch.object(upkeep, "fetch_release", return_value=old), \
+                mock.patch.object(upkeep, "show_error"), mock.patch.object(upkeep, "restart"):
+            upkeep.fetch_missing_app(self.folder)
+        self.assertEqual(self.read("upkeep.py"), b"previous")
 
     def test_failed_first_download_goes_back_to_the_old_version(self):
         (self.folder / "upkeep.py.bak").write_text("previous")

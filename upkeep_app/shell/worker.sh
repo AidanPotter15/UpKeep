@@ -22,13 +22,14 @@ LIMIT=(timeout -k 10 120)  # for checks that could hang
 
 # What happened. Each one set to 1 becomes a word in the result; see result() in statuses.py.
 fail=0   # an apt step failed
+space=0  # too little disk space, so nothing new was installed
 stale=0  # a package source didn't refresh
 held=0   # some packages need a full-upgrade
 warn=0   # a less important step failed
 left=0   # updates remain that need the user
 
 # The app reads these headings to show progress.
-steps=7
+steps=8
 command -v snap >/dev/null && steps=$((steps + 1))
 command -v flatpak >/dev/null && steps=$((steps + 1))
 current=0
@@ -68,6 +69,57 @@ refresh_package_lists() {
         echo "WARNING: at least one repository did not refresh."
         stale=1
     fi
+}
+
+# Running out of space halfway can leave a machine broken, so check first. Snaps and
+# Flatpaks don't say what they need, but they undo a failed update by themselves.
+check_disk_space() {
+    step "Checking disk space"
+    local download
+    download="$(download_mb)" || echo "WARNING: could not work out the download size."
+    has_space "${download:-0}" && return
+    echo "Making room by removing unused packages and old downloads."
+    "${APT[@]}" autoremove
+    apt-get clean
+    has_space "${download:-0}" && return
+    echo "Stopped before installing anything new. Free up some space, then update again."
+    space=1
+    fail=1  # older versions of the app don't know the word "space"
+}
+
+# Megabytes apt still has to download for the upgrade.
+download_mb() (
+    set -o pipefail
+    apt-get --print-uris -y upgrade --with-new-pkgs \
+        | awk '/^\047/ {bytes += $3} END {print int(bytes / 1000000) + 1}'
+)
+
+has_space() {  # DOWNLOAD_MB
+    local spare=200 enough=0
+    # Downloads go in /var and are unpacked into /usr, often on the same disk.
+    if [ "$(stat -c %d /var/cache/apt)" = "$(stat -c %d /usr)" ]; then
+        has_free /usr $((2 * $1 + spare)) || enough=1
+    else
+        has_free /var/cache/apt $(($1 + spare)) || enough=1
+        has_free /usr $(($1 + spare)) || enough=1
+    fi
+    # A new kernel needs about as much as the largest one there, with room to build it.
+    if mountpoint -q /boot && apt_installable | grep -q '^linux-image'; then
+        has_free /boot $((2 * $(largest_mb 'initrd*') + $(largest_mb 'vmlinu*') + 10)) || enough=1
+    fi
+    return "$enough"
+}
+
+has_free() {  # FOLDER MB
+    local free
+    free="$(df --output=avail -B 1000000 "$1" | tail -n 1)"
+    echo "$1: $((free)) MB free, about $2 MB needed."
+    [ "$free" -ge "$2" ]
+}
+
+largest_mb() {  # NAME_PATTERN
+    find /boot -maxdepth 1 -type f -name "$1" -printf '%s\n' \
+        | sort -n | tail -n 1 | awk '{mb = $1 / 1000000} END {print int(mb) + 1}'
 }
 
 upgrade_packages() {
@@ -264,6 +316,7 @@ kernels() { find /boot -maxdepth 1 -name 'vmlinuz-*' 2>/dev/null | sort; }
 publish_result() {
     local result=ok
     [ "$fail" = 1 ] && result="$result fail"
+    [ "$space" = 1 ] && result="$result space"
     [ "$stale" = 1 ] && result="$result stale"
     [ "$held" = 1 ] && result="$result held"
     [ "$warn" = 1 ] && result="$result warn"
@@ -282,9 +335,12 @@ publish_result() {
 old_kernels="$(kernels)"
 finish_interrupted_installs
 refresh_package_lists
-upgrade_packages
-update_snaps
-update_flatpaks
+check_disk_space
+if [ "$space" = 0 ]; then
+    upgrade_packages
+    update_snaps
+    update_flatpaks
+fi
 verify_packages
-list_whats_left
+[ "$space" = 0 ] && list_whats_left
 publish_result

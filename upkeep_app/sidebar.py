@@ -13,10 +13,13 @@ class SystemRow(QWidget):
         self.host = host
         self.dot = Dot()
         self.title = ShortText(style="muted")
+        self.updated = ShortText(style="muted")
+        self.updated.hide()
         text = QVBoxLayout()
         text.setSpacing(1)
         text.addWidget(ShortText(host.name, "name"))
         text.addWidget(self.title)
+        text.addWidget(self.updated)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(12, 9, 8, 9)
         layout.setSpacing(11)
@@ -27,6 +30,11 @@ class SystemRow(QWidget):
     def show_status(self, status):
         self.dot.show_kind(status.kind)
         self.title.set_text(status.title)
+
+    def show_updated(self, text):
+        self.updated.set_text(text)
+        self.updated.setVisible(bool(text))
+        self.layout().activate()
 
 
 class Sidebar(QFrame):
@@ -79,12 +87,23 @@ class Sidebar(QFrame):
         return self.list.currentRow()
 
     def show_status(self, name, status):
+        for item, row in self.rows(name):
+            row.show_status(status)
+            self.describe(item, row, status)
+
+    def show_updated(self, name, text):
+        """`text` says when it was last updated. It can be empty."""
+        for item, row in self.rows(name):
+            row.show_updated(text)
+            item.setSizeHint(row.sizeHint())
+
+    def rows(self, name):
+        """The list item and row for a system, if it's there."""
         for number in range(self.list.count()):
             item = self.list.item(number)
             row = self.list.itemWidget(item)
             if row.host.name == name:
-                row.show_status(status)
-                self.describe(item, row, status)
+                yield item, row
 
     def describe(self, item, row, status):
         """For screen readers."""

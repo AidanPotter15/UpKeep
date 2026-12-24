@@ -1,12 +1,13 @@
 """The main window: connects the sidebar and details pane to the jobs."""
 import threading
+import time
 from dataclasses import dataclass, field
 
-from PyQt6.QtCore import QEvent, Qt, QUrl
+from PyQt6.QtCore import QEvent, Qt, QTimer, QUrl
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import QDialog, QHBoxLayout, QMessageBox, QWidget
 
-from . import connection, statuses, storage, theme
+from . import connection, notify, statuses, storage, theme, waiting
 from .app_update import AppUpdater
 from .config import APP
 from .details import Details
@@ -30,12 +31,16 @@ class Window(QWidget):
         self.lock = lock                # held while the app is open
         self.hosts = storage.load_hosts()
         self.pending = storage.load_jobs()  # name -> job id not yet confirmed
+        self.updated = storage.load_updated()  # name -> when it was last updated
         self.settings = storage.load_settings()
         self.running = {}               # name -> its Job thread
         self.logs = {}                  # name -> log text
         self.statuses = {}              # name -> Status
         self.leftovers = {}             # name -> list of Leftover from its last update
         self.testing = set()            # names whose connection is being tested
+        self.counting = {}              # name -> number of its latest check for updates
+        self.checks = 0                 # checks started so far
+        self.just_finished = []         # names to put in the next notification
         self.batch = None               # the Batch waiting to start, if any
         self.links_opened = set()       # sign-in links already offered
         self.save_failed = self.log_failed = False  # warn about each only once
@@ -44,10 +49,12 @@ class Window(QWidget):
         self.signals.status.connect(self.set_status)
         self.signals.log.connect(self.add_log)
         self.signals.left.connect(self.set_leftovers)
+        self.signals.updated.connect(self.set_updated)
         self.signals.auth.connect(self.offer_sign_in)
         self.signals.started.connect(self.remember_job)
         self.signals.finished.connect(self.job_finished)
         self.signals.checked.connect(self.connection_tested)
+        self.signals.counted.connect(self.updates_counted)
 
         self.build()
         self.updater = AppUpdater(self)
@@ -57,13 +64,16 @@ class Window(QWidget):
         self.show_hosts()
         self.resume_jobs()
         self.test_all()
+        self.clock = QTimer(self, interval=10 * 60 * 1000)  # keep "3 hours ago" right
+        self.clock.timeout.connect(self.show_times)
+        self.clock.start()
 
     def build(self):
         self.setWindowTitle(APP)
         self.resize(900, 580)
         self.sidebar = Sidebar(self.update_all, self.add_host)
         self.sidebar.selected.connect(self.show_selected)
-        self.sidebar.menu.addAction("Check connections", self.check_again)
+        self.sidebar.menu.addAction("Check all systems", self.check_again)
         save_logs = self.sidebar.menu.addAction("Save logs")
         save_logs.setCheckable(True)
         save_logs.setChecked(self.settings["save_logs"])
@@ -72,7 +82,7 @@ class Window(QWidget):
         self.sidebar.menu.addAction("About Upkeep", self.show_about)
 
         self.details = Details(self.update_selected, self.reboot_selected, self.add_host)
-        self.details.menu.addAction("Check connection", self.check_selected)
+        self.details.menu.addAction("Check again", self.check_selected)
         self.details.menu.addAction("Edit", self.edit_host)
         self.details.menu.addAction("Remove", self.remove_host)
 
@@ -145,13 +155,26 @@ class Window(QWidget):
         if select is None:
             select = max(self.sidebar.current_row(), 0)
         self.sidebar.fill(self.hosts, {h.name: self.status_of(h.name) for h in self.hosts}, select)
+        self.show_times()
 
     def show_selected(self):
         host = self.selected()
         name = host.name if host else ""
         self.details.show_host(host, self.status_of(name), self.leftovers.get(name, []),
                                self.logs.get(name, ""))
+        self.details.show_updated(self.updated_text(name))
         self.show_busy()
+
+    def updated_text(self, name):
+        """When a system was last updated, or "" if that isn't known."""
+        when = self.updated.get(name)
+        return f"Updated {statuses.ago(time.time() - when)}" if when else ""
+
+    def show_times(self):
+        for host in self.hosts:
+            self.sidebar.show_updated(host.name, self.updated_text(host.name))
+            if self.is_selected(host.name):
+                self.details.show_updated(self.updated_text(host.name))
 
     def show_busy(self):
         """Turn off buttons that can't be used right now."""
@@ -170,6 +193,11 @@ class Window(QWidget):
         self.leftovers[name] = leftovers
         if self.is_selected(name):
             self.details.show_leftovers(leftovers)
+
+    def set_updated(self, name, when):
+        self.updated[name] = when
+        self.save(storage.save_updated, self.updated)
+        self.show_times()
 
     def add_log(self, name, text):
         text = CONTROL.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
@@ -205,7 +233,7 @@ class Window(QWidget):
         if box.exec() == QMessageBox.StandardButton.Yes:
             QDesktopServices.openUrl(QUrl(url))
 
-    # ----- connection tests -----
+    # ----- checking systems -----
     def test_all(self):
         for host in self.hosts:
             self.test_connection(host)
@@ -221,24 +249,39 @@ class Window(QWidget):
             self.test_connection(host)
 
     def test_connection(self, host):
-        """Try to log in, in the background. Ends in connection_tested."""
+        """Try to log in, then count the updates waiting, in the background.
+
+        Ends in connection_tested and updates_counted.
+        """
         name = host.name
         if name in self.running or name in self.pending or name in self.testing:
             return
+        self.checks += 1
+        number = self.counting[name] = self.checks
         if host.is_local:
             self.show_connected(name)
-            return
-        self.testing.add(name)
-        if self.status_of(name) in statuses.CONNECTION:
-            self.set_status(name, statuses.CHECKING)
+        else:
+            self.testing.add(name)
+            if self.status_of(name).from_check:
+                self.set_status(name, statuses.CHECKING)
 
         def work():
+            if not host.is_local and not log_in():
+                return
+            try:
+                found = waiting.check(host, lambda url: self.signals.auth.emit(name, url))
+            except Exception as exc:
+                found = str(exc)
+            self.signals.counted.emit(name, number, found)
+
+        def log_in():
             try:
                 code, _, err = connection.run_script(
                     host, "true", on_url=lambda url: self.signals.auth.emit(name, url))
             except Exception as exc:  # e.g. ssh is not installed
                 code, err = 1, str(exc)
             self.signals.checked.emit(name, host.target, code == 0, err.strip())
+            return code == 0
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -250,6 +293,7 @@ class Window(QWidget):
             return
         if host and name not in self.running:
             if not connected:
+                self.counting.pop(name, None)
                 self.show_connection_error(host, error)
             else:
                 self.show_connected(name)
@@ -260,10 +304,25 @@ class Window(QWidget):
             if not self.batch.waiting:
                 self.start_batch()
 
+    def updates_counted(self, name, number, found):
+        """`found` is a Waiting, or the reason there isn't one."""
+        if self.counting.get(name) != number:  # a job or a newer check has started since
+            return
+        del self.counting[name]
+        counted = isinstance(found, waiting.Waiting)
+        if not counted:
+            self.add_log(name, f"[app] Couldn't look for updates: {found}\n")
+        status = self.status_of(name)
+        # Newer updates may replace a good result. Anything else a job said is worth keeping.
+        if status.from_check:
+            self.set_status(name, statuses.waiting(found) if counted else statuses.NOT_COUNTED)
+        elif status.kind == statuses.GOOD and counted and found.total:
+            self.set_status(name, statuses.waiting(found))
+
     def show_connected(self, name):
         """Only replaces a connection problem. The result of a job is worth keeping."""
         status = self.status_of(name)
-        if status in statuses.CONNECTION or status.retry:
+        if status.from_check or status.retry:
             self.set_status(name, statuses.CONNECTED)
 
     def show_connection_error(self, host, error):
@@ -278,6 +337,7 @@ class Window(QWidget):
     def start_job(self, kind, host, **options):
         job = kind(host, self.signals, self.settings, **options)
         self.running[host.name] = job
+        self.counting.pop(host.name, None)  # its answer would be out of date
         self.show_busy()
         job.start()
         return job
@@ -292,6 +352,16 @@ class Window(QWidget):
         # A failed launch or a confirmed result is done with; UNKNOWN is kept.
         if over and self.pending.pop(name, None):
             self.save(storage.save_jobs, self.pending)
+        self.just_finished.append(name)
+        if not self.running:
+            self.notify_finished()
+
+    def notify_finished(self):
+        """Tell the user everything is done, unless they're looking at the window."""
+        names, self.just_finished = self.just_finished, []
+        if not self.isActiveWindow():
+            notify.show("Upkeep has finished", "\n".join(
+                f"{name}: {self.status_of(name).title}" for name in names))
 
     def resume_jobs(self):
         """Go back to watching jobs whose result was never confirmed."""
@@ -398,6 +468,7 @@ class Window(QWidget):
             self.statuses.pop(name, None)
             self.logs.pop(name, None)
             self.leftovers.pop(name, None)
+            self.counting.pop(name, None)
         self.save(storage.save_hosts, self.hosts)
         self.show_hosts(select)
 
@@ -417,6 +488,10 @@ class Window(QWidget):
         if dialog.exec() == QDialog.DialogCode.Accepted:
             new = dialog.value()
             self.hosts[self.hosts.index(old)] = new
+            when = self.updated.pop(old.name, None)
+            if when and new.target == old.target:  # only the name changed
+                self.updated[new.name] = when
+            self.save(storage.save_updated, self.updated)
             self.hosts_changed(old.name, new.name)
             self.test_connection(new)
 
@@ -433,6 +508,8 @@ class Window(QWidget):
         if self.confirm(question):
             if self.pending.pop(host.name, None):
                 self.save(storage.save_jobs, self.pending)
+            if self.updated.pop(host.name, None):
+                self.save(storage.save_updated, self.updated)
             self.hosts.remove(host)
             self.hosts_changed(host.name)
 

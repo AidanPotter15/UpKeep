@@ -72,6 +72,7 @@ class Details(QScrollArea):
 
         self.name = ShortText(style="heading")
         self.address = ShortText(style="muted")
+        self.updated = ShortText(style="muted")
         self.update_button = button("Update", update)
         self.restart_button = button("Restart", restart)
         self.more_button, self.menu = menu_button("More for this system")
@@ -79,6 +80,7 @@ class Details(QScrollArea):
         names.setSpacing(2)
         names.addWidget(self.name)
         names.addWidget(self.address)
+        names.addWidget(self.updated)
         top = QHBoxLayout()
         top.setSpacing(8)
         top.addLayout(names, 1)
@@ -165,6 +167,10 @@ class Details(QScrollArea):
             self.progress.setValue(min(step, steps))
         self.update_button.setText("Try again" if status.retry else "Update")
         set_style(self.restart_button, "primary" if status.restart else "button")
+
+    def show_updated(self, text):
+        self.updated.set_text(text)
+        self.updated.setVisible(bool(text))
 
     def show_leftovers(self, leftovers):
         clear_layout(self.rows)

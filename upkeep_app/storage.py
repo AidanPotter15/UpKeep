@@ -3,6 +3,7 @@
 The files can be damaged or edited by hand, so loading never trusts what it finds.
 """
 import json
+import math
 import re
 from dataclasses import asdict, dataclass
 
@@ -77,6 +78,19 @@ def load_jobs():
 
 def save_jobs(jobs):
     _save(config.JOBS_FILE, jobs)
+
+
+def load_updated():
+    """Read when each system was last updated: system name -> seconds since 1970."""
+    saved = _load(config.UPDATED_FILE, {})
+    if not isinstance(saved, dict):
+        return {}
+    return {name: when for name, when in saved.items()
+            if type(when) in (int, float) and math.isfinite(when) and when > 0}
+
+
+def save_updated(updated):
+    _save(config.UPDATED_FILE, updated)
 
 
 def load_settings():

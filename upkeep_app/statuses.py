@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 
 from . import leftovers as leftover_updates
+from .waiting import KINDS
 
 # What kind of news it is. Sets the color.
 GOOD, BUSY, ATTENTION, BAD, NEUTRAL = "good", "busy", "attention", "bad", "neutral"
@@ -16,16 +17,55 @@ class Status:
     retry: bool = False       # offer "Try again" instead of "Update"
     restart: bool = False     # the machine wants a restart
     show_log: bool = False    # the log explains it, so open it
+    from_check: bool = False  # not the result of a job, so a new check may replace it
 
 
-# ----- connection -----
-CHECKING = Status(NEUTRAL, "Checking connection")
-CONNECTED = Status(NEUTRAL, "Connected", "Press Update to install updates.")
+# ----- checks -----
+CHECKING = Status(NEUTRAL, "Checking connection", from_check=True)
+CONNECTED = Status(NEUTRAL, "Connected", "Looking for updates.", from_check=True)
+NOT_COUNTED = Status(NEUTRAL, "Connected", "Couldn't look for updates. Press Update to install "
+                     "any there are.", from_check=True)
 NOT_CONNECTED = Status(BAD, "Can't connect", "It may be off, or not on this network.",
-                       retry=True, show_log=True)
-SIGN_IN = Status(ATTENTION, "Waiting for Tailscale sign-in", "Sign in using the link to go on.")
-# These only describe the connection, so a new test may replace them.
-CONNECTION = (CHECKING, CONNECTED, NOT_CONNECTED, SIGN_IN)
+                       retry=True, show_log=True, from_check=True)
+SIGN_IN = Status(ATTENTION, "Waiting for Tailscale sign-in", "Sign in using the link to go on.",
+                 from_check=True)
+
+
+def waiting(found):
+    """Describe a Waiting: the updates a check found."""
+    notes = []
+    if found.total:
+        notes.append(_list(f"{number} {KINDS[kind][number != 1]}"
+                           for kind, number in found.counts.items() if number) + ".")
+    if found.unchecked:
+        notes.append(f"Couldn't check {_list(KINDS[kind][1] for kind in found.unchecked)}.")
+    if found.is_old and "apt" not in found.unchecked:
+        notes.append("Its package list is out of date, so some may be missing.")
+    if found.total:
+        title = "1 update available" if found.total == 1 else f"{found.total} updates available"
+        return Status(ATTENTION, title, " ".join(notes), from_check=True)
+    if found.unchecked:
+        others = " Nothing else is waiting." if found.counts and not found.is_old else ""
+        return Status(NEUTRAL, "Connected", " ".join(notes) + others, from_check=True)
+    return Status(NEUTRAL if notes else GOOD, "No updates found", " ".join(notes),
+                  from_check=True)
+
+
+def _list(words):
+    """"a", "a and b" or "a, b and c"."""
+    *first, last = words
+    return f"{', '.join(first)} and {last}" if first else last
+
+
+def ago(seconds):
+    """How long ago something was, in words."""
+    for size, unit in ((86400 * 365, "year"), (86400 * 30, "month"), (86400, "day"),
+                       (3600, "hour")):
+        if seconds >= size:
+            number = int(seconds // size)
+            return f"{number} {unit}{'s' if number > 1 else ''} ago"
+    return "less than an hour ago"
+
 
 # ----- any job -----
 WAITING = Status(BUSY, "Waiting for the others", "This computer is updated last.")
@@ -51,10 +91,18 @@ def updating(step=None, steps=None, name=""):
     return Status(BUSY, "Updating", f"Step {step} of {steps}: {name}", progress=(step, steps))
 
 
+def was_updated(words):
+    """Whether these result words mean the updates went in."""
+    return "ok" in words and not {"fail", "stale", "space"} & set(words)
+
+
 def result(words, leftovers=()):
     """Turn the worker's result words into a status, worst problem first."""
     restart = "reboot" in words
     also = " It also needs a restart." if restart else ""
+    if "space" in words:
+        return Status(BAD, "Not enough disk space", "New updates weren't installed. The log says "
+                      "how much space is needed." + also, restart=restart, show_log=True)
     if "fail" in words or "ok" not in words:
         return Status(BAD, "Update failed", "The log says what went wrong." + also,
                       restart=restart, show_log=True)

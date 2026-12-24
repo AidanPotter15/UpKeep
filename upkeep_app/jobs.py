@@ -22,9 +22,11 @@ class Signals(QObject):
     log = pyqtSignal(str, str)        # name, text for the log
     left = pyqtSignal(str, object)    # name, list of Leftover
     auth = pyqtSignal(str, str)       # name, Tailscale sign-in link
+    updated = pyqtSignal(str, float)  # name, when it was updated
     started = pyqtSignal(str, str)    # name, job id to remember
     finished = pyqtSignal(str, bool)  # name, False if the result is still unknown
     checked = pyqtSignal(str, str, bool, str)  # name, target, connected, error
+    counted = pyqtSignal(str, int, object)  # name, check number, Waiting or error text
 
 
 class Job(threading.Thread):
@@ -97,6 +99,14 @@ class Job(threading.Thread):
         self.log(f"[app] {status.title} (exit {code}):\n{text}")
         self.status(status)
         return False
+
+
+def started_at(job_id):
+    """When an update started, going by its id. It may have ended long before we heard."""
+    try:
+        return min(time.mktime(time.strptime(job_id[:15], "%Y%m%d-%H%M%S")), time.time())
+    except (ValueError, OverflowError):
+        return time.time()
 
 
 class UpdateJob(Job):
@@ -194,6 +204,8 @@ class UpdateJob(Job):
         if code == 0 and found == "LEFT":  # otherwise the log still lists them
             left = leftovers.parse(listed.decode(errors="replace"))
         self.signals.left.emit(self.host.name, left)
+        if statuses.was_updated(words):
+            self.signals.updated.emit(self.host.name, started_at(self.job_id))
         self.status(statuses.result(words, left))
 
     def clear_log(self):

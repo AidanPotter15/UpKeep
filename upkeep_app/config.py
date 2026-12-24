@@ -10,6 +10,7 @@ CONFIG_DIR = Path.home() / ".config" / "upkeep"
 LOG_DIR = Path.home() / ".local" / "state" / "upkeep"
 HOSTS_FILE = CONFIG_DIR / "hosts.json"
 JOBS_FILE = CONFIG_DIR / "jobs.json"
+UPDATED_FILE = CONFIG_DIR / "updated.json"
 SETTINGS_FILE = CONFIG_DIR / "settings.json"
 LOCK_FILE = CONFIG_DIR / "app.lock"
 MAX_LOG_FILE = 5_000_000          # saved logs start a new file at this size

@@ -10,10 +10,12 @@ They also read __version__ and __changes__ from it, so keep both here as plain s
 Copyright (c) 2026 PotterPlaysGames. MIT License.
 """
 import ast
+import hashlib
 import io
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -21,23 +23,23 @@ import urllib.request
 from pathlib import Path
 from typing import NamedTuple
 
-__version__ = "1.8.0"
-__changes__ = """A friendlier window:
-- Your systems are on the left, and what the selected one needs is on the right
-- Plain statuses, with progress while a system updates
-- Follows your light or dark theme
+__version__ = "1.9.0"
+__changes__ = """See what's waiting:
+- Shows how many updates each system has before you install them
+- Shows when each system was last updated
+- Tells you with a notification when everything has finished
 
-More complete updates:
-- Installs updates for Flatpaks that belong to one user, which KDE Discover kept showing
-- Lists anything it couldn't install, with the command for each: packages, snaps and Flatpaks
-  that are on hold, blocked or still waiting
-- Lists firmware updates, but never installs them
-
-Behind the scenes:
-- The code is split into small files that are easier to read and change
-- App updates now include everything, such as the icon"""
+Safer updates:
+- Checks for enough disk space before installing anything
+- New versions of Upkeep must be signed by its author, or they're refused"""
 
 RELEASE_URL = "https://github.com/AidanPotter15/UpKeep/archive/refs/heads/main.tar.gz"
+# Only releases signed with one of these keys are installed. release.sh makes the signature.
+# To change keys, first publish a release that lists both the old and the new one.
+RELEASE_KEYS = (
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJhBW9jeSQ7GDxQesGvuAgO5cRXBKIkIKB3bytKOduiE upkeep",
+)
+SIGNATURE = "release.sig"
 MAX_DOWNLOAD = 10_000_000  # bytes; a release is far smaller than this
 # The only files a release may install. Neither part of a path can start with a dot.
 APP_FILE = re.compile(r"upkeep\.(py|svg)|upkeep_app/(\w[\w-]*/)*\w[\w.-]*")
@@ -65,18 +67,12 @@ def fetch_release():
 
 
 def read_release(data):
-    """Read a release from its .tar.gz. Nothing in it is run."""
-    files = {}
-    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
-        for entry in archive:
-            path = entry.name.partition("/")[2]  # GitHub puts everything in one folder
-            if entry.size > MAX_DOWNLOAD:
-                raise ValueError("a file in the download is too large")
-            if entry.isfile() and APP_FILE.fullmatch(path):
-                files[path] = archive.extractfile(entry).read()
+    """Check a release's signature and read it. Nothing in it is run."""
+    files, signature = unpack(data)
     missing = REQUIRED - files.keys()
     if missing:
         raise ValueError(f"the download is missing {', '.join(sorted(missing))}")
+    check_signature(files, signature)
     for path, contents in files.items():
         if path.endswith(".py"):
             compile(contents, path, "exec")  # refuse a broken download
@@ -87,6 +83,42 @@ def read_release(data):
     if not isinstance(changes, str):
         raise ValueError("bad release notes")
     return Release(version, changes, files)
+
+
+def unpack(data):
+    """Returns the app's files (path -> contents) and the signature from a .tar.gz."""
+    files, signature = {}, b""
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        for entry in archive:
+            path = entry.name.partition("/")[2]  # GitHub puts everything in one folder
+            if entry.size > MAX_DOWNLOAD:
+                raise ValueError("a file in the download is too large")
+            if entry.isfile() and APP_FILE.fullmatch(path):
+                files[path] = archive.extractfile(entry).read()
+            elif entry.isfile() and path == SIGNATURE:
+                signature = archive.extractfile(entry).read()
+    return files, signature
+
+
+def signed_text(files):
+    """What the signature covers: every file's name and contents. Adding, removing or
+    changing any of them breaks it."""
+    lines = [f"{hashlib.sha256(files[path]).hexdigest()}  {path}\n" for path in sorted(files)]
+    return "".join(lines).encode()
+
+
+def check_signature(files, signature):
+    """Refuse files that weren't signed by Upkeep's author."""
+    with tempfile.TemporaryDirectory() as folder:
+        keys, signature_file = Path(folder, "keys"), Path(folder, "signature")
+        keys.write_text("".join(f'upkeep namespaces="upkeep" {key}\n' for key in RELEASE_KEYS))
+        signature_file.write_bytes(signature)
+        result = subprocess.run(
+            ["ssh-keygen", "-Y", "verify", "-f", keys, "-I", "upkeep", "-n", "upkeep",
+             "-s", signature_file],
+            input=signed_text(files), capture_output=True, timeout=30)
+    if result.returncode != 0:
+        raise ValueError("this version isn't signed by Upkeep's author, so it was refused")
 
 
 def read_constant(source, name):
@@ -132,7 +164,10 @@ def restart(folder):
 def fetch_missing_app(folder):
     """Only this file is here, so get the rest. If that fails, go back to the old version."""
     try:
-        install_release(fetch_release().files, folder)
+        release = fetch_release()
+        if version_tuple(release.version) < version_tuple(__version__):
+            raise ValueError("the download is older than this version")
+        install_release(release.files, folder)
     except Exception as exc:  # offline, bad file, full disk
         old = folder / "upkeep.py.bak"
         if not old.exists():

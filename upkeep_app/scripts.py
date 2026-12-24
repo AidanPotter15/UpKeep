@@ -59,6 +59,11 @@ def reboot():
                    UNIT=config.UNIT)
 
 
+def check():
+    """Counts the updates waiting, without installing any."""
+    return _script("check.sh")
+
+
 def health():
     """Prints the boot ID, system state and any failed services."""
     return _script("health.sh", BOOT_ID_FILE=config.BOOT_ID_FILE)

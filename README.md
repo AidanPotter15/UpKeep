@@ -9,12 +9,14 @@ Update and reboot all your Linux machines from one window.
 ## Features
 
 - **One click** updates this computer and every machine you can reach over SSH, including over Tailscale.
+- **Shows what's waiting** on each system before you update it, and when you last did.
 - **Survives dropped connections.** Updates run on each machine as a systemd job. If the network drops, or you close the app, Upkeep reconnects and reads the real result.
 - **Honest status.** It tells you when a reboot is needed, when something failed, and which updates it couldn't install.
 - **Remote reboot** that waits for the machine to come back and lists any services that failed to start.
 - **Live log** for each system, with an option to save no log files.
 - **Follows your theme**, light or dark.
-- **Built-in updates** for Upkeep itself.
+- **Tells you when it's finished** with a desktop notification.
+- **Built-in updates** for Upkeep itself, signed by its author.
 
 ## Requirements
 
@@ -60,11 +62,16 @@ Then open **Upkeep** from your app menu.
 
 Names from your `~/.ssh/config` work too, which is how to use a different port or key.
 
-The system should show **Connected**. If it doesn't, select it and read the technical log.
+The system should show the updates it has waiting. If it can't connect, select it and read
+the technical log.
 
 ## Use
 
 Your systems are on the left. Pick one to see its status and what it needs.
+
+When it opens, Upkeep counts the updates waiting on each system. Nothing is installed, and
+it doesn't need your password. It goes by the package list each system already has, and says
+so if that list is more than two days old. Flatpaks that belong to other users aren't counted.
 
 - **Update all** updates every connected system. This computer goes last.
 - **Update** and **Restart** act on the selected system. Restart your own computer from its
@@ -73,7 +80,7 @@ Your systems are on the left. Pick one to see its status and what it needs.
 - **Technical log** shows everything the update printed. It opens by itself when something
   goes wrong.
 - The **⋯** menu next to a system's buttons has Edit and Remove. The one on the left has
-  Check connections, Save logs and About.
+  Check all systems, Save logs and About.
 
 Enter each system's `sudo` password when asked. If several share one, tick the box to send
 the first password to the blank fields. If a system doesn't ask for a `sudo` password, leave
@@ -86,7 +93,9 @@ To launch Upkeep from a hotkey or a Stream Deck button, run `~/.local/bin/upkeep
 
 | Status | Meaning |
 | --- | --- |
-| Connected | SSH login works |
+| Updates available | It has updates you can install |
+| No updates found | Nothing was waiting when Upkeep checked |
+| Connected | SSH login works, but Upkeep hasn't counted the updates, or couldn't |
 | Can't connect | SSH login failed; the log says why |
 | Updating | The job is running, and which step it's on |
 | Up to date | Finished, and Upkeep found nothing left to install |
@@ -94,6 +103,7 @@ To launch Upkeep from a hotkey or a Stream Deck button, run `~/.local/bin/upkeep
 | Updates need you | Finished, but Upkeep couldn't install some. It lists them, with the command to use |
 | Updated with warnings | A cleanup, snap or Flatpak step failed, or Upkeep couldn't check what was left |
 | Not fully updated | A package source didn't refresh |
+| Not enough disk space | Nothing new was installed; the log says how much space is needed |
 | Update failed | Read the log |
 | Wrong password | `sudo` refused it; nothing was changed |
 | Not restarted | Something is installing packages; try again later |
@@ -104,12 +114,14 @@ To launch Upkeep from a hotkey or a Stream Deck button, run `~/.local/bin/upkeep
 
 1. Finishes any interrupted package installs
 2. Refreshes the package lists
-3. Upgrades apt packages, keeping your existing configuration files
-4. Removes unused packages (`apt-get autoremove`)
-5. Refreshes snaps and Flatpaks, if installed. That includes Flatpaks that belong to one user,
+3. Checks that there's enough disk space for the apt packages. If not, it removes unused
+   packages and old downloads, and stops if that isn't enough.
+4. Upgrades apt packages, keeping your existing configuration files
+5. Removes unused packages (`apt-get autoremove`)
+6. Refreshes snaps and Flatpaks, if installed. That includes Flatpaks that belong to one user,
    for every user on the machine. Those are updated as that user, never as root.
-6. Checks that the package system is healthy
-7. Lists updates it didn't install:
+7. Checks that the package system is healthy
+8. Lists updates it didn't install:
    - packages, snaps and Flatpaks that are on hold, blocked or still waiting
    - firmware updates, on physical machines with `fwupd`. Upkeep never installs firmware.
    - Ubuntu updates being rolled out in stages. These arrive by themselves, so they are only
@@ -135,9 +147,9 @@ Upkeep runs commands as root on your machines. Please read the code before you t
   earlier runs stay on managed machines until they age out. Your system's own `sudo`, SSH
   and apt logs are not affected.
 - **Self-update:** at startup Upkeep checks this repository on GitHub. It installs a new
-  version only when you confirm. Downloads use HTTPS but **are not signed**, so you are
-  trusting whoever can push to this repository. If you'd rather not, update by hand after
-  reading the changes.
+  version only when you confirm, and only if it's signed with the author's key. Someone who
+  can change this repository but doesn't have that key can't update your copy. Versions
+  before 1.9.0 don't check this, and neither does `git pull`.
 
 ## Update Upkeep
 

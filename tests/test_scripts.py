@@ -11,7 +11,8 @@ JOB = "20260102-030405-abcdef"
 class Scripts(unittest.TestCase):
     def test_every_script_is_valid_bash(self):
         for script in (scripts.worker(), scripts.launch(JOB), scripts.status(JOB, 0),
-                       scripts.clear_log(JOB), scripts.leftovers(JOB), scripts.reboot(), scripts.health()):
+                       scripts.clear_log(JOB), scripts.leftovers(JOB), scripts.reboot(),
+                       scripts.health(), scripts.check()):
             subprocess.run(["bash", "-n", "-c", script], check=True)
 
     def test_bad_job_ids_are_refused(self):

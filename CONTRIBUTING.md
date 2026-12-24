@@ -16,10 +16,12 @@ Close the installed Upkeep first, because only one copy can be open at a time.
 | what an update does on a machine | `upkeep_app/shell/worker.sh` (the steps are listed at the bottom) |
 | how an update or reboot is started, watched and reported | `upkeep_app/jobs.py` |
 | the wording and color of any status | `upkeep_app/statuses.py` |
+| counting the updates that are waiting | `upkeep_app/waiting.py` and `upkeep_app/shell/check.sh` |
 | the updates it couldn't install: wording and commands | `upkeep_app/leftovers.py` |
 | the main window: what the buttons do | `upkeep_app/window.py` |
 | the main window: how it looks | `sidebar.py`, `details.py` and `theme.py` in `upkeep_app/` |
 | the About, Add/Edit and password windows | `upkeep_app/dialogs.py` |
+| desktop notifications | `upkeep_app/notify.py` |
 | SSH options, running commands | `upkeep_app/connection.py` |
 | what's saved on this computer | `upkeep_app/storage.py` |
 | folders, time limits, size limits | `upkeep_app/config.py` |
@@ -31,13 +33,14 @@ ID in front of a script from `upkeep_app/shell/`.
 
 ## How an update works
 
-1. The window tests each connection, then asks for `sudo` passwords.
+1. The window tests each connection and counts the updates waiting. When you press Update,
+   it asks for `sudo` passwords.
 2. Each machine gets its own `UpdateJob` thread. This computer goes last.
 3. `launch.sh` runs on the machine with `sudo` and starts `worker.sh` as a systemd job.
 4. `worker.sh` installs the updates. It writes a log, a list of what it left behind, and
    finally a result file with words such as `ok held reboot`.
 5. The thread keeps running `status.sh` over new SSH connections until there is a result.
-   The log's `=== 3 of 9: ... ===` headings show the progress, and `statuses.py` turns the
+   The log's `=== 3 of 10: ... ===` headings show the progress, and `statuses.py` turns the
    words into the status you see.
 
 The update belongs to the machine, not to the connection. That's why a dropped connection or
@@ -65,3 +68,19 @@ new features.
 - Try changes to jobs or shell scripts on a real system you can afford to break, such as a
   virtual machine. Faked commands have hidden real bugs.
 - Keep personal details (names, hostnames, addresses) out of code, screenshots and commits.
+
+## Releasing
+
+Only Upkeep's author can release. Installed copies offer whatever version is on `main`, and
+refuse it unless `release.sig` matches the files.
+
+1. Raise `__version__` and rewrite `__changes__` in `upkeep.py`. Update the README and commit.
+2. Run `./release.sh` on `main`. It runs the tests, signs the release, checks the signature
+   the way installed copies will, asks, and pushes.
+
+Changes pushed to `main` without `release.sh` break the signature, so "Check for updates"
+shows an error until the next release. Work on a branch instead.
+
+The private key is in `~/.ssh/upkeep-release` on the author's computer, and must never be in
+the repository. Its public half is in `RELEASE_KEYS` in `upkeep.py`. If the private key is
+lost, installed copies can't be updated any more except by hand.
